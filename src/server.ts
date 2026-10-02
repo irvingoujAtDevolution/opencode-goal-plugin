@@ -54,6 +54,7 @@ type Options = {
   max_goal_duration_seconds?: number
   no_progress_token_threshold?: number
   max_no_progress_turns?: number
+  max_backoff_seconds?: number
   restricted_agents?: string[]
   allow_goal_execution_from_plan?: boolean
   max_objective_chars?: number
@@ -81,6 +82,7 @@ type UpdateGoalArgs =
 const DEFAULT_MAX_AUTO_TURNS = 25
 const DEFAULT_CONTINUE_INTERVAL_SECONDS = 3
 const DEFAULT_MAX_PROMPT_FAILURES = 3
+const DEFAULT_MAX_BACKOFF_SECONDS = 600
 const DEFAULT_COMMAND_NAME = "goal"
 const DEFAULT_RESTRICTED_AGENTS = ["plan"]
 const TASK_SETTLE_DELAY_MS = 25
@@ -94,6 +96,21 @@ const TRANSPORT_ERROR_PATTERN =
   /\b(?:network|fetch|socket|connect|connection|timeout|timed out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|transport|stream|websocket|offline|internet|request failed|proxy)\b/i
 const NON_TRANSPORT_TERMINAL_PATTERN = /\b(?:abort(?:ed)?|interrupt(?:ed|ion)?)\b/i
 const NON_PROGRESS_TOOLS = new Set(["get_goal", "get_goal_history", "list_all_goals"])
+// Calling the goal tools themselves never advances the objective, so they do
+// not count as work when judging whether a continuation turn made progress.
+const GOAL_TOOL_NAMES = new Set([
+  "clear_goal",
+  "create_goal",
+  "get_goal",
+  "get_goal_history",
+  "list_all_goals",
+  "replace_goal",
+  "set_goal",
+  "stop_goal",
+  "update_goal",
+  "update_goal_objective",
+  "update_goal_status",
+])
 const TASK_TERMINAL_STATES = new Set<TaskState>(["completed", "error", "cancelled"])
 const activeContinuations = new Set<string>()
 
@@ -115,6 +132,8 @@ type TaskRecord = {
   state: TaskState
   terminalUnreconciled: boolean
   runningSince: number | null
+  lastActivityAt: number | null
+  toolsInFlight: Set<string>
   terminalAt: number | null
   lastAssistantMessageIDAtTerminal: string | null
 }
@@ -461,9 +480,18 @@ function taskHeader(output: string) {
   return resultIndex === -1 ? output : output.slice(0, resultIndex)
 }
 
+// OpenCode 2 `subagent` tool: a completed or synthetic result is wrapped in
+// `<subagent sessionID="..." state="...">`, and a background launch returns
+// "The subagent is working in the background (sessionID: ...)".
+const SUBAGENT_XML_ID_PATTERN = /<subagent\s+[^>]*\bsessionID=["']([^"']+)["'][^>]*>/i
+const SUBAGENT_XML_STATE_PATTERN = /<subagent\s+[^>]*\bstate=["'](running|completed|error|cancelled)["'][^>]*>/i
+const SUBAGENT_BACKGROUND_PATTERN = /\bis working in the background\s*\(sessionID:\s*([^\s()]+)\)/i
+
 function parseTaskID(output: string) {
   const xmlMatch = /<task\s+[^>]*\bid=["']([^"']+)["'][^>]*>/i.exec(output)
   if (xmlMatch?.[1]) return xmlMatch[1]
+  const subagentMatch = SUBAGENT_XML_ID_PATTERN.exec(output) ?? SUBAGENT_BACKGROUND_PATTERN.exec(output)
+  if (subagentMatch?.[1]) return subagentMatch[1]
   for (const line of output.split(/\r?\n/)) {
     const match = /^task_id:\s*([^\s()]+)(?:\s*\(.*)?$/i.exec(line.trim())
     if (match?.[1]) return match[1]
@@ -472,8 +500,11 @@ function parseTaskID(output: string) {
 }
 
 function parseTaskState(output: string): TaskState | undefined {
-  const xmlMatch = /<task\s+[^>]*\bstate=["'](running|completed|error|cancelled)["'][^>]*>/i.exec(output)
+  const xmlMatch =
+    /<task\s+[^>]*\bstate=["'](running|completed|error|cancelled)["'][^>]*>/i.exec(output) ??
+    SUBAGENT_XML_STATE_PATTERN.exec(output)
   if (xmlMatch?.[1]) return xmlMatch[1].toLowerCase() as TaskState
+  if (SUBAGENT_BACKGROUND_PATTERN.test(output)) return "running"
   for (const line of taskHeader(output).split(/\r?\n/)) {
     const match = /^state:\s*(running|completed|error|cancelled)\s*$/i.exec(line.trim())
     if (match?.[1]) return match[1].toLowerCase() as TaskState
@@ -564,6 +595,14 @@ function continuationDelayFromSnapshot(minIntervalSeconds: number, lastContinuat
   return Math.max(0, (lastContinuationAt + minIntervalSeconds + 1) * 1000 - now) + RETRY_SETTLE_MS
 }
 
+// Consecutive continuation turns that made no progress double the wait before
+// the next one, up to maxBackoffSeconds, instead of re-prompting at full speed.
+function continuationIntervalSeconds(minIntervalSeconds: number, noProgressTurns: number, maxBackoffSeconds: number) {
+  if (noProgressTurns <= 0 || maxBackoffSeconds <= 0) return minIntervalSeconds
+  const backoff = Math.max(minIntervalSeconds, 1) * 2 ** Math.min(noProgressTurns, 30)
+  return Math.max(minIntervalSeconds, Math.min(maxBackoffSeconds, backoff))
+}
+
 function pendingAttemptOf(goal: InternalGoalSnapshot | null): PendingAttempt | null {
   return goal?.pendingAttempt ?? null
 }
@@ -635,12 +674,16 @@ function toolOutputFailed(output: unknown) {
   return false
 }
 
-// A task record must not defer goal continuation forever. `runningSince` bounds a
-// child that stays listed but never reports a terminal state; `terminalAt` bounds a
-// terminal child whose result is never reconciled by an orchestrator turn.
+// A task record must not defer goal continuation forever. A running child is
+// bounded by how long it has been silent (no lifecycle, step, or tool event),
+// not by how long ago it started, so long-running delegated work keeps
+// deferring while it is visibly alive. A child with a tool call in flight is
+// alive even when silent. `terminalAt` bounds a terminal child whose result is
+// never reconciled by an orchestrator turn.
 function taskBlockExpired(task: TaskRecord, maxBlockMs: number | null, now: number) {
   if (maxBlockMs == null) return false
-  const blockingSince = task.state === "running" ? task.runningSince : task.terminalAt
+  if (task.state === "running" && task.toolsInFlight.size > 0) return false
+  const blockingSince = task.state === "running" ? task.lastActivityAt ?? task.runningSince : task.terminalAt
   return blockingSince != null && now - blockingSince >= maxBlockMs
 }
 
@@ -731,6 +774,19 @@ class TaskTracker {
     if (status === "idle") this.markTerminal(sessionID, "completed", task.parentSessionID)
   }
 
+  // Any event from a running child proves it is still alive. Tool calls are
+  // tracked separately so a single long tool call (a build, a benchmark) keeps
+  // the child alive even though it emits nothing until it returns.
+  observeChildActivity(sessionID: string, eventType: string, data: Record<string, unknown>) {
+    const task = this.tasks.get(sessionID)
+    if (!task || task.state !== "running") return
+    task.lastActivityAt = Date.now()
+    const callID = typeof data.id === "string" ? data.id : undefined
+    if (!callID) return
+    if (eventType === "session.tool.called") task.toolsInFlight.add(callID)
+    else if (eventType === "session.tool.success" || eventType === "session.tool.failed") task.toolsInFlight.delete(callID)
+  }
+
   observeSessionDeleted(sessionID: string) {
     this.tasks.delete(sessionID)
     for (const task of this.tasks.values()) {
@@ -752,7 +808,7 @@ class TaskTracker {
       for (const part of message.parts ?? []) {
         const status = parseTaskStatus(textFromPart(part))
         if (!status) continue
-        if (status.state === "running") this.markRunning(sessionID, status.taskID)
+        if (status.state === "running") this.markRunning(sessionID, status.taskID, false)
         else this.markTerminal(status.taskID, status.state, sessionID, { resetReconciled: true })
       }
     }
@@ -790,7 +846,7 @@ class TaskTracker {
         if (entry.state.status === "streaming" || entry.state.status === "running") continue
         const status = parseTaskStatus(toolTextFromV2Content(entry.state.content ?? []))
         if (!status) continue
-        if (status.state === "running") this.markRunning(parentSessionID, status.taskID)
+        if (status.state === "running") this.markRunning(parentSessionID, status.taskID, false)
         else this.markTerminal(status.taskID, status.state, parentSessionID, { resetReconciled: true, terminalAt })
       }
     }
@@ -847,7 +903,7 @@ class TaskTracker {
     for (const childID of childIDs) {
       const status = statuses[childID]
       const statusType = isRecord(status) && typeof status.type === "string" ? status.type : undefined
-      if (statusType === "busy") this.markRunning(parentSessionID, childID)
+      if (statusType === "busy") this.markRunning(parentSessionID, childID, false)
       else if (statusType === "idle") {
         if (this.tasks.has(childID)) this.markTerminal(childID, "completed", parentSessionID)
         else this.markSnapshotIdle(parentSessionID, childID)
@@ -855,15 +911,22 @@ class TaskTracker {
     }
   }
 
-  private markRunning(parentSessionID: string, taskID: string) {
+  // `live` marks a fresh signal from the host (a status, lifecycle, or tool
+  // event). Re-parsing old transcript text must not refresh the activity clock,
+  // or a child that never finishes would defer the goal forever.
+  private markRunning(parentSessionID: string, taskID: string, live = true) {
     const existing = this.tasks.get(taskID)
     this.clearSnapshotIdle(parentSessionID, taskID)
+    const now = Date.now()
+    const wasRunning = existing?.state === "running"
     this.tasks.set(taskID, {
       taskID,
       parentSessionID,
       state: "running",
       terminalUnreconciled: false,
-      runningSince: existing?.state === "running" ? existing.runningSince ?? Date.now() : Date.now(),
+      runningSince: wasRunning ? existing.runningSince ?? now : now,
+      lastActivityAt: live || !wasRunning ? now : existing.lastActivityAt ?? now,
+      toolsInFlight: wasRunning ? existing.toolsInFlight : new Set(),
       terminalAt: null,
       lastAssistantMessageIDAtTerminal: existing?.lastAssistantMessageIDAtTerminal ?? null,
     })
@@ -907,6 +970,8 @@ class TaskTracker {
       state,
       terminalUnreconciled: true,
       runningSince: null,
+      lastActivityAt: null,
+      toolsInFlight: new Set(),
       terminalAt: options.terminalAt ?? (continuesExistingTerminal ? existing.terminalAt ?? Date.now() : Date.now()),
       lastAssistantMessageIDAtTerminal: continuesExistingTerminal
         ? existing.lastAssistantMessageIDAtTerminal
@@ -997,7 +1062,7 @@ async function recordAssistantMessage(
     text,
     outputTokens: outputTokensFromMessage(message) ?? null,
     noProgressTokenThreshold: positiveIntegerOrNull(options.no_progress_token_threshold),
-    maxNoProgressTurns: positiveIntegerOrNull(options.max_no_progress_turns),
+    maxNoProgressTurns: nonNegativeIntegerOrNull(options.max_no_progress_turns),
     evaluateContinuation,
     completedAt: messageCompletedAt(message),
   })
@@ -1308,13 +1373,13 @@ function clearToolAttemptsForSession(attempts: Map<string, string | null>, sessi
 const server: Plugin = async ({ client }, options?: Options) => {
   const autoContinue = options?.auto_continue ?? true
   const deferWhileTasksActive = options?.defer_while_tasks_active ?? true
-  const maxAutoTurns = positiveIntegerOrNull(options?.max_auto_turns) ?? DEFAULT_MAX_AUTO_TURNS
+  const maxAutoTurns = nonNegativeIntegerOrNull(options?.max_auto_turns) ?? DEFAULT_MAX_AUTO_TURNS
   const minInterval = nonNegativeIntegerOrNull(options?.min_continue_interval_seconds) ?? DEFAULT_CONTINUE_INTERVAL_SECONDS
   const maxTurnTimeMs = timeoutMillisecondsFromSeconds(options?.max_turn_time)
   const maxTaskBlockMs = timeoutMillisecondsFromSeconds(
     options?.max_task_block_seconds ?? DEFAULT_MAX_TASK_BLOCK_SECONDS,
   )
-  const maxPromptFailures = positiveIntegerOrNull(options?.max_prompt_failures) ?? DEFAULT_MAX_PROMPT_FAILURES
+  const maxPromptFailures = nonNegativeIntegerOrNull(options?.max_prompt_failures) ?? DEFAULT_MAX_PROMPT_FAILURES
   const registerCommand = options?.register_command ?? true
   const commandName = commandNameFromOptions(options)
   const locale = resolveLocale(options?.locale)
@@ -2087,13 +2152,14 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
   const options = (context.options ?? {}) as Options
   const autoContinue = options.auto_continue ?? true
   const deferWhileTasksActive = options.defer_while_tasks_active ?? true
-  const maxAutoTurns = positiveIntegerOrNull(options.max_auto_turns) ?? DEFAULT_MAX_AUTO_TURNS
+  const maxAutoTurns = nonNegativeIntegerOrNull(options.max_auto_turns) ?? DEFAULT_MAX_AUTO_TURNS
   const minInterval = nonNegativeIntegerOrNull(options.min_continue_interval_seconds) ?? DEFAULT_CONTINUE_INTERVAL_SECONDS
+  const maxBackoffSeconds = nonNegativeIntegerOrNull(options.max_backoff_seconds) ?? DEFAULT_MAX_BACKOFF_SECONDS
   const maxTurnTimeMs = timeoutMillisecondsFromSeconds(options.max_turn_time)
   const maxTaskBlockMs = timeoutMillisecondsFromSeconds(
     options.max_task_block_seconds ?? DEFAULT_MAX_TASK_BLOCK_SECONDS,
   )
-  const maxPromptFailures = positiveIntegerOrNull(options.max_prompt_failures) ?? DEFAULT_MAX_PROMPT_FAILURES
+  const maxPromptFailures = nonNegativeIntegerOrNull(options.max_prompt_failures) ?? DEFAULT_MAX_PROMPT_FAILURES
   const registerCommand = options.register_command ?? true
   const commandName = commandNameFromOptions(options)
   const locale = resolveLocale(options.locale)
@@ -2110,6 +2176,10 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
   // See the V1 comment: pending-attempt id captured at tool-call start so a
   // delayed tool output cannot clear a newer pending attempt.
   const toolAttempts = new Map<string, string | null>()
+  // Non-goal tool calls since the latest continuation was reserved. A
+  // continuation turn that called no tools made no progress, however much
+  // text it produced (for example a reworded "still waiting" message).
+  const turnToolCalls = new Map<string, number>()
   const explicitResumeRequests = new Set<string>()
   const planAgents = restrictedAgentSet(options)
   const isPlanAgent = (agent: unknown) => typeof agent === "string" && planAgents.has(agent.trim().toLowerCase())
@@ -2338,7 +2408,8 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
           text: latestStep.text,
           outputTokens: latestStep.outputTokens,
           noProgressTokenThreshold: positiveIntegerOrNull(options.no_progress_token_threshold),
-          maxNoProgressTurns: positiveIntegerOrNull(options.max_no_progress_turns),
+          maxNoProgressTurns: nonNegativeIntegerOrNull(options.max_no_progress_turns),
+          toolCalls: turnToolCalls.get(sessionID) ?? 0,
           evaluateContinuation: true,
           completedAt: latestStep.completedAt,
         })
@@ -2395,21 +2466,23 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
       if (!autoContinue) return
       if (nativeRetrySessions.has(sessionID)) return
 
-      const goal = await reserveContinuation(sessionID, maxAutoTurns, minInterval)
+      const interval = continuationIntervalSeconds(minInterval, current.noProgressTurns, maxBackoffSeconds)
+      const goal = await reserveContinuation(sessionID, maxAutoTurns, interval)
       if (!goal) {
         // A fast execution can settle before the minimum interval expires.
         // There may be no further idle event, so retain a timed wake-up rather
         // than dropping the only continuation signal.
         const waiting = await getGoalInternal(sessionID)
-        if (waiting?.status === "active" && waiting.pendingAttempt == null && waiting.lastContinuationAt != null && minInterval > 0) {
+        if (waiting?.status === "active" && waiting.pendingAttempt == null && waiting.lastContinuationAt != null && interval > 0) {
           scheduleSettledContinuation(
             sessionID,
-            continuationDelayFromSnapshot(minInterval, waiting.lastContinuationAt),
+            continuationDelayFromSnapshot(interval, waiting.lastContinuationAt),
             scheduled != null,
           )
         }
         return
       }
+      turnToolCalls.set(sessionID, 0)
       attemptReservedAt = goal.pendingAttempt?.reservedAt ?? Date.now()
       attemptGoalID = goal.id
       attemptID = goal.pendingAttempt?.id
@@ -2540,6 +2613,7 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
   async function handleV2Event(event: V2EventLike) {
     const data = event.data
     const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined
+    if (sessionID) taskTracker.observeChildActivity(sessionID, event.type, data)
     // subscribe() is server-wide. Every loaded location has a plugin instance;
     // only the owner may account usage or send a goal prompt for this event.
     // Still observe foreign child lifecycles for cross-location Task deferral.
@@ -2726,6 +2800,7 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
         scheduledContinuations.delete(sessionID)
         taskDeferredSessions.delete(sessionID)
         clearToolAttemptsForSession(toolAttempts, sessionID)
+        turnToolCalls.delete(sessionID)
         taskTracker.observeSessionDeleted(sessionID)
         latestStepBySession.delete(sessionID)
         stepTokenSums.delete(sessionID)
@@ -2784,7 +2859,7 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
           text,
           outputTokens,
           noProgressTokenThreshold: positiveIntegerOrNull(options.no_progress_token_threshold),
-          maxNoProgressTurns: positiveIntegerOrNull(options.max_no_progress_turns),
+          maxNoProgressTurns: nonNegativeIntegerOrNull(options.max_no_progress_turns),
           completedAt: event.created,
         })
         await reconcileLocalMarkerAfterProgress(locallyDeliveredPendingSessions, sessionID, afterStep)
@@ -2824,7 +2899,7 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
           text,
           outputTokens,
           noProgressTokenThreshold: positiveIntegerOrNull(options.no_progress_token_threshold),
-          maxNoProgressTurns: positiveIntegerOrNull(options.max_no_progress_turns),
+          maxNoProgressTurns: nonNegativeIntegerOrNull(options.max_no_progress_turns),
           completedAt: event.created,
         })
         await reconcileLocalMarkerAfterProgress(locallyDeliveredPendingSessions, sessionID, afterStep)
@@ -2948,6 +3023,9 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
       const sessionID = typeof input.sessionID === "string" ? input.sessionID : undefined
       // Tool execution only happens in the session's owning location.
       if (sessionID) markSessionOwnership(sessionID, true)
+      if (sessionID && typeof input.tool === "string" && !GOAL_TOOL_NAMES.has(input.tool.toLowerCase())) {
+        turnToolCalls.set(sessionID, (turnToolCalls.get(sessionID) ?? 0) + 1)
+      }
       const callID = typeof input.id === "string" ? input.id : undefined
       if (sessionID && callID) {
         const goal = await getGoalInternal(sessionID)

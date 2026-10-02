@@ -50,7 +50,14 @@ export type AssistantProgressInput = {
   text?: string
   outputTokens?: number | null
   noProgressTokenThreshold?: number | null
+  /** 0 never pauses for lack of progress. */
   maxNoProgressTurns?: number | null
+  /**
+   * Non-goal tool calls made during the continuation turn. When provided, it
+   * alone decides progress: a turn that called no tools made none, however
+   * much text it produced.
+   */
+  toolCalls?: number
   evaluateContinuation?: boolean
   /** Millisecond completedAt of the assistant message, for correlating progress to the current attempt. */
   completedAt?: number | null
@@ -1251,7 +1258,7 @@ export async function recordAssistantProgress(sessionID: string, input: Assistan
     const messageID = input.messageID?.trim() ?? ""
     const outputTokens = positiveIntegerOrNull(input.outputTokens) ?? 0
     const threshold = positiveIntegerOrNull(input.noProgressTokenThreshold) ?? goal.noProgressTokenThreshold
-    const maxNoProgressTurns = positiveIntegerOrNull(input.maxNoProgressTurns) ?? goal.maxNoProgressTurns
+    const maxNoProgressTurns = nonNegativeIntegerOrNull(input.maxNoProgressTurns) ?? goal.maxNoProgressTurns
     const summary = summarizeText(text)
     const substantive = /[\p{L}\p{N}]/u.test(text)
     const previousSummary = summarizeText(goal.lastAssistantText)
@@ -1295,7 +1302,8 @@ export async function recordAssistantProgress(sessionID: string, input: Assistan
       goal.pendingAttempt = null
       const lowOutput = outputTokens > 0 && outputTokens < (threshold ?? DEFAULT_NO_PROGRESS_TOKEN_THRESHOLD)
       const changedSinceContinuation = Boolean(summary && summary !== goal.continuationBaselineSummary)
-      if (lowOutput && !changedSinceContinuation) {
+      const noProgress = input.toolCalls != null ? input.toolCalls <= 0 : lowOutput && !changedSinceContinuation
+      if (noProgress) {
         goal.noProgressTurns += 1
         if (maxNoProgressTurns && goal.noProgressTurns >= maxNoProgressTurns) {
           accountWallClock(goal)
@@ -1306,7 +1314,7 @@ export async function recordAssistantProgress(sessionID: string, input: Assistan
           goal.lastStatus = goal.blocker
           pushHistory(goal, "warning", goal.blocker)
         } else {
-          goal.lastStatus = `Low-progress continuation turn detected (${goal.noProgressTurns}/${maxNoProgressTurns ?? "unbounded"}).`
+          goal.lastStatus = `Low-progress continuation turn detected (${goal.noProgressTurns}/${maxNoProgressTurns || "unbounded"}).`
           pushHistory(goal, "warning", goal.lastStatus)
         }
       } else {
@@ -1454,7 +1462,7 @@ export async function recordContinuationResult(
     goal.pendingAttempt = null
     goal.lastStatus = `Auto-continue failed ${goal.continuationFailures} time(s).`
     pushHistory(goal, "error", goal.lastStatus)
-    if (goal.continuationFailures >= maxFailures) {
+    if (maxFailures > 0 && goal.continuationFailures >= maxFailures) {
       accountWallClock(goal, now)
       goal.status = "paused"
       goal.lastAccountedAt = null

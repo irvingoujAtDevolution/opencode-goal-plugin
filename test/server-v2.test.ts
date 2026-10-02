@@ -3,7 +3,15 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import plugin from "../src/server"
-import { cancelGoal, createGoal, getGoal, getGoalInternal, recordContinuationResult, reserveContinuation } from "../src/state"
+import {
+  cancelGoal,
+  createGoal,
+  getGoal,
+  getGoalInternal,
+  recordContinuationResult,
+  recordToolProgress,
+  reserveContinuation,
+} from "../src/state"
 
 const TOOL_NAMES = [
   "clear_goal",
@@ -1469,6 +1477,174 @@ test("V2 running child session stops blocking after the task block ceiling", asy
   mock.stream.end()
   await cleanup()
 }, 20_000)
+
+test("V2 a child that keeps reporting activity keeps deferring past the task block ceiling", async () => {
+  const mock = makeMockContext({ min_continue_interval_seconds: 0, max_task_block_seconds: 0.3 })
+  const cleanup = await setupPlugin(mock as never)
+  await createGoalViaV2Tool(mock, "wait for long delegated work")
+
+  mock.stream.push({ type: "session.created", created: 100, data: { sessionID: "child", parentID: "ses_v2" } })
+  mock.stream.push({ type: "session.idle", created: 101, data: { sessionID: "ses_v2" } })
+  // The child stays busy for several deferral re-checks (one per second), well
+  // past the 300ms ceiling, but keeps emitting events.
+  for (let index = 0; index < 25; index++) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await mock.stream.push({
+      type: "session.step.started",
+      created: Date.now(),
+      data: { sessionID: "child", assistantMessageID: `msg_child_${index}`, agent: "general" },
+    })
+  }
+  expect(mock.promptCalls).toHaveLength(0)
+
+  // Once the child goes silent for the whole ceiling, the goal resumes.
+  await waitFor(() => mock.promptCalls.length === 1, 5_000)
+
+  mock.stream.end()
+  await cleanup()
+}, 20_000)
+
+test("V2 a child with a tool call in flight is never treated as stalled", async () => {
+  const mock = makeMockContext({ min_continue_interval_seconds: 0, max_task_block_seconds: 0.3 })
+  const cleanup = await setupPlugin(mock as never)
+  await createGoalViaV2Tool(mock, "wait for a long benchmark run")
+
+  mock.stream.push({ type: "session.created", created: 100, data: { sessionID: "child", parentID: "ses_v2" } })
+  mock.stream.push({ type: "session.tool.called", created: 101, data: { sessionID: "child", id: "call_bench" } })
+  mock.stream.push({ type: "session.idle", created: 102, data: { sessionID: "ses_v2" } })
+  await new Promise((resolve) => setTimeout(resolve, 2_500))
+  expect(mock.promptCalls).toHaveLength(0)
+
+  await mock.stream.push({ type: "session.tool.success", created: Date.now(), data: { sessionID: "child", id: "call_bench" } })
+  await waitFor(() => mock.promptCalls.length === 1, 5_000)
+
+  mock.stream.end()
+  await cleanup()
+}, 20_000)
+
+test("V2 a background subagent launch defers continuation until the child finishes and is reconciled", async () => {
+  const mock = makeMockContext({ min_continue_interval_seconds: 0 })
+  const cleanup = await setupPlugin(mock as never)
+  await createGoalViaV2Tool(mock, "delegate work to a background subagent")
+
+  await mock.hooks["execute.before"]!({ tool: "subagent", sessionID: "ses_v2", id: "call_sub" })
+  await mock.hooks["execute.after"]!({
+    tool: "subagent",
+    sessionID: "ses_v2",
+    id: "call_sub",
+    status: "completed",
+    result: {
+      output:
+        "The subagent is working in the background (sessionID: ses_child). You will be notified automatically when it finishes.",
+    },
+  })
+  await mock.stream.push({ type: "session.execution.succeeded", created: Date.now(), data: { sessionID: "ses_v2" } })
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  expect(mock.promptCalls).toHaveLength(0)
+
+  // The child finishes; the host then wakes the parent with the result, and
+  // only after that turn does the goal continue.
+  await mock.stream.push({ type: "session.execution.succeeded", created: Date.now(), data: { sessionID: "ses_child" } })
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  expect(mock.promptCalls).toHaveLength(0)
+  mock.stream.push({ type: "session.execution.started", created: Date.now(), data: { sessionID: "ses_v2" } })
+  mock.stream.push({ type: "session.step.started", created: Date.now(), data: { sessionID: "ses_v2", assistantMessageID: "msg_after_child", agent: "build" } })
+  mock.stream.push({ type: "session.text.ended", created: Date.now(), data: { sessionID: "ses_v2", assistantMessageID: "msg_after_child", text: "Read the subagent report." } })
+  mock.stream.push({ type: "session.step.ended", created: Date.now(), data: { sessionID: "ses_v2", assistantMessageID: "msg_after_child", tokens: { output: 40 } } })
+  await mock.stream.push({ type: "session.execution.succeeded", created: Date.now(), data: { sessionID: "ses_v2" } })
+  await waitFor(() => mock.promptCalls.length === 1)
+
+  mock.stream.end()
+  await cleanup()
+})
+
+async function finishTextOnlyTurn(mock: MockContext, messageID: string, text: string) {
+  mock.stream.push({ type: "session.execution.started", created: Date.now(), data: { sessionID: "ses_v2" } })
+  mock.stream.push({ type: "session.step.started", created: Date.now(), data: { sessionID: "ses_v2", assistantMessageID: messageID, agent: "build" } })
+  mock.stream.push({ type: "session.text.ended", created: Date.now(), data: { sessionID: "ses_v2", assistantMessageID: messageID, text } })
+  mock.stream.push({ type: "session.step.ended", created: Date.now(), data: { sessionID: "ses_v2", assistantMessageID: messageID, tokens: { output: 120 } } })
+  await mock.stream.push({ type: "session.execution.succeeded", created: Date.now(), data: { sessionID: "ses_v2" } })
+}
+
+test("V2 continuation turns without tool calls back off instead of pausing when max_no_progress_turns is 0", async () => {
+  const mock = makeMockContext({ min_continue_interval_seconds: 1, max_no_progress_turns: 0, max_backoff_seconds: 2 })
+  const cleanup = await setupPlugin(mock as never)
+  await createGoalViaV2Tool(mock, "keep going without spinning")
+  await mock.stream.push({ type: "session.execution.succeeded", created: Date.now(), data: { sessionID: "ses_v2" } })
+  expect(mock.promptCalls).toHaveLength(1)
+  const first = (await getGoal("ses_v2"))!.lastContinuationAt!
+
+  // Long, reworded "still waiting" replies used to count as progress because
+  // they cleared the output-token threshold and changed the text.
+  await finishTextOnlyTurn(mock, "msg_wait_1", "Both agents are still running and neither has reported back yet.")
+  await waitFor(() => mock.promptCalls.length === 2, 6_000)
+  const second = (await getGoal("ses_v2"))!.lastContinuationAt!
+  expect(second - first).toBeGreaterThanOrEqual(2)
+
+  await finishTextOnlyTurn(mock, "msg_wait_2", "Still waiting; nothing new has come in from either agent.")
+  await waitFor(() => mock.promptCalls.length === 3, 6_000)
+  const goal = (await getGoal("ses_v2"))!
+  expect(goal.lastContinuationAt! - second).toBeGreaterThanOrEqual(2)
+  expect(goal.status).toBe("active")
+  expect(goal.noProgressTurns).toBe(2)
+
+  mock.stream.end()
+  await cleanup()
+}, 20_000)
+
+test("V2 a continuation turn that calls tools counts as progress", async () => {
+  const mock = makeMockContext({ min_continue_interval_seconds: 0, max_no_progress_turns: 1 })
+  const cleanup = await setupPlugin(mock as never)
+  await createGoalViaV2Tool(mock, "do real work every turn")
+  await mock.stream.push({ type: "session.execution.succeeded", created: Date.now(), data: { sessionID: "ses_v2" } })
+  expect(mock.promptCalls).toHaveLength(1)
+
+  await mock.hooks["execute.before"]!({ tool: "bash", sessionID: "ses_v2", id: "call_build" })
+  await mock.hooks["execute.before"]!({ tool: "get_goal", sessionID: "ses_v2", id: "call_goal" })
+  await finishTextOnlyTurn(mock, "msg_work", "Ran the build.")
+  await waitFor(() => mock.promptCalls.length === 2)
+  expect((await getGoal("ses_v2"))?.noProgressTurns).toBe(0)
+
+  // Calling only goal tools is not work: with a ceiling of 1 the goal pauses.
+  await mock.hooks["execute.before"]!({ tool: "get_goal", sessionID: "ses_v2", id: "call_goal_2" })
+  await finishTextOnlyTurn(mock, "msg_idle", "Checked the goal state again.")
+  await waitFor(async () => (await getGoal("ses_v2"))?.status === "paused")
+  expect(mock.promptCalls).toHaveLength(2)
+
+  mock.stream.end()
+  await cleanup()
+})
+
+test("V2 max_auto_turns 0 never limits auto-continuation", async () => {
+  const mock = makeMockContext({ min_continue_interval_seconds: 0, max_auto_turns: 0 })
+  const cleanup = await setupPlugin(mock as never)
+  await createGoalViaV2Tool(mock, "run for as long as it takes")
+  for (let turn = 0; turn < 30; turn++) {
+    await reserveContinuation("ses_v2", 1_000, 0)
+    await recordToolProgress("ses_v2", "work done")
+  }
+  expect((await getGoalInternal("ses_v2"))?.autoTurns).toBe(30)
+
+  await mock.stream.push({ type: "session.execution.succeeded", created: Date.now(), data: { sessionID: "ses_v2" } })
+  expect(mock.promptCalls).toHaveLength(1)
+  const goal = await getGoalInternal("ses_v2")
+  expect(goal?.status).toBe("active")
+  expect(goal?.autoTurns).toBe(31)
+
+  mock.stream.end()
+  await cleanup()
+})
+
+test("a max_prompt_failures ceiling of 0 never pauses the goal", async () => {
+  await createGoal("ses_v2", "survive a flaky transport")
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await reserveContinuation("ses_v2", 0, 0)
+    await recordContinuationResult("ses_v2", "failure", 0)
+  }
+  const goal = await getGoalInternal("ses_v2")
+  expect(goal?.status).toBe("active")
+  expect(goal?.continuationFailures).toBe(5)
+})
 
 // "No prompt was sent" cannot distinguish a stopped loop from a running one here - a
 // cleared goal is refused later in runAutoContinue either way - so these lifecycle tests

@@ -987,7 +987,7 @@ async function recordAssistantProgress(sessionID, input) {
     const messageID = input.messageID?.trim() ?? "";
     const outputTokens = positiveIntegerOrNull(input.outputTokens) ?? 0;
     const threshold = positiveIntegerOrNull(input.noProgressTokenThreshold) ?? goal.noProgressTokenThreshold;
-    const maxNoProgressTurns = positiveIntegerOrNull(input.maxNoProgressTurns) ?? goal.maxNoProgressTurns;
+    const maxNoProgressTurns = nonNegativeIntegerOrNull(input.maxNoProgressTurns) ?? goal.maxNoProgressTurns;
     const summary = summarizeText(text);
     const substantive = /[\p{L}\p{N}]/u.test(text);
     const previousSummary = summarizeText(goal.lastAssistantText);
@@ -1013,7 +1013,8 @@ async function recordAssistantProgress(sessionID, input) {
       goal.pendingAttempt = null;
       const lowOutput = outputTokens > 0 && outputTokens < (threshold ?? DEFAULT_NO_PROGRESS_TOKEN_THRESHOLD);
       const changedSinceContinuation = Boolean(summary && summary !== goal.continuationBaselineSummary);
-      if (lowOutput && !changedSinceContinuation) {
+      const noProgress = input.toolCalls != null ? input.toolCalls <= 0 : lowOutput && !changedSinceContinuation;
+      if (noProgress) {
         goal.noProgressTurns += 1;
         if (maxNoProgressTurns && goal.noProgressTurns >= maxNoProgressTurns) {
           accountWallClock(goal);
@@ -1024,7 +1025,7 @@ async function recordAssistantProgress(sessionID, input) {
           goal.lastStatus = goal.blocker;
           pushHistory(goal, "warning", goal.blocker);
         } else {
-          goal.lastStatus = `Low-progress continuation turn detected (${goal.noProgressTurns}/${maxNoProgressTurns ?? "unbounded"}).`;
+          goal.lastStatus = `Low-progress continuation turn detected (${goal.noProgressTurns}/${maxNoProgressTurns || "unbounded"}).`;
           pushHistory(goal, "warning", goal.lastStatus);
         }
       } else {
@@ -1139,7 +1140,7 @@ async function recordContinuationResult(sessionID, result, maxFailures, options)
     goal.pendingAttempt = null;
     goal.lastStatus = `Auto-continue failed ${goal.continuationFailures} time(s).`;
     pushHistory(goal, "error", goal.lastStatus);
-    if (goal.continuationFailures >= maxFailures) {
+    if (maxFailures > 0 && goal.continuationFailures >= maxFailures) {
       accountWallClock(goal, now);
       goal.status = "paused";
       goal.lastAccountedAt = null;
@@ -1921,6 +1922,7 @@ Preserve the goal objective, status, elapsed time, budget usage, latest checkpoi
 var DEFAULT_MAX_AUTO_TURNS = 25;
 var DEFAULT_CONTINUE_INTERVAL_SECONDS = 3;
 var DEFAULT_MAX_PROMPT_FAILURES = 3;
+var DEFAULT_MAX_BACKOFF_SECONDS = 600;
 var DEFAULT_COMMAND_NAME = "goal";
 var DEFAULT_RESTRICTED_AGENTS = ["plan"];
 var TASK_SETTLE_DELAY_MS = 25;
@@ -1933,6 +1935,19 @@ var RETRY_SETTLE_MS = 25;
 var TRANSPORT_ERROR_PATTERN = /\b(?:network|fetch|socket|connect|connection|timeout|timed out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|transport|stream|websocket|offline|internet|request failed|proxy)\b/i;
 var NON_TRANSPORT_TERMINAL_PATTERN = /\b(?:abort(?:ed)?|interrupt(?:ed|ion)?)\b/i;
 var NON_PROGRESS_TOOLS = new Set(["get_goal", "get_goal_history", "list_all_goals"]);
+var GOAL_TOOL_NAMES = new Set([
+  "clear_goal",
+  "create_goal",
+  "get_goal",
+  "get_goal_history",
+  "list_all_goals",
+  "replace_goal",
+  "set_goal",
+  "stop_goal",
+  "update_goal",
+  "update_goal_objective",
+  "update_goal_status"
+]);
 var TASK_TERMINAL_STATES = new Set(["completed", "error", "cancelled"]);
 var activeContinuations = new Set;
 function restrictedAgentSet(options) {
@@ -2235,10 +2250,16 @@ function taskHeader(output) {
   const resultIndex = output.search(/<task_(?:result|error)>/);
   return resultIndex === -1 ? output : output.slice(0, resultIndex);
 }
+var SUBAGENT_XML_ID_PATTERN = /<subagent\s+[^>]*\bsessionID=["']([^"']+)["'][^>]*>/i;
+var SUBAGENT_XML_STATE_PATTERN = /<subagent\s+[^>]*\bstate=["'](running|completed|error|cancelled)["'][^>]*>/i;
+var SUBAGENT_BACKGROUND_PATTERN = /\bis working in the background\s*\(sessionID:\s*([^\s()]+)\)/i;
 function parseTaskID(output) {
   const xmlMatch = /<task\s+[^>]*\bid=["']([^"']+)["'][^>]*>/i.exec(output);
   if (xmlMatch?.[1])
     return xmlMatch[1];
+  const subagentMatch = SUBAGENT_XML_ID_PATTERN.exec(output) ?? SUBAGENT_BACKGROUND_PATTERN.exec(output);
+  if (subagentMatch?.[1])
+    return subagentMatch[1];
   for (const line of output.split(/\r?\n/)) {
     const match = /^task_id:\s*([^\s()]+)(?:\s*\(.*)?$/i.exec(line.trim());
     if (match?.[1])
@@ -2247,9 +2268,11 @@ function parseTaskID(output) {
   return;
 }
 function parseTaskState(output) {
-  const xmlMatch = /<task\s+[^>]*\bstate=["'](running|completed|error|cancelled)["'][^>]*>/i.exec(output);
+  const xmlMatch = /<task\s+[^>]*\bstate=["'](running|completed|error|cancelled)["'][^>]*>/i.exec(output) ?? SUBAGENT_XML_STATE_PATTERN.exec(output);
   if (xmlMatch?.[1])
     return xmlMatch[1].toLowerCase();
+  if (SUBAGENT_BACKGROUND_PATTERN.test(output))
+    return "running";
   for (const line of taskHeader(output).split(/\r?\n/)) {
     const match = /^state:\s*(running|completed|error|cancelled)\s*$/i.exec(line.trim());
     if (match?.[1])
@@ -2336,6 +2359,12 @@ function continuationDelayFromSnapshot(minIntervalSeconds, lastContinuationAt, n
     return RETRY_SETTLE_MS;
   return Math.max(0, (lastContinuationAt + minIntervalSeconds + 1) * 1000 - now) + RETRY_SETTLE_MS;
 }
+function continuationIntervalSeconds(minIntervalSeconds, noProgressTurns, maxBackoffSeconds) {
+  if (noProgressTurns <= 0 || maxBackoffSeconds <= 0)
+    return minIntervalSeconds;
+  const backoff = Math.max(minIntervalSeconds, 1) * 2 ** Math.min(noProgressTurns, 30);
+  return Math.max(minIntervalSeconds, Math.min(maxBackoffSeconds, backoff));
+}
 function pendingAttemptOf(goal) {
   return goal?.pendingAttempt ?? null;
 }
@@ -2406,7 +2435,9 @@ function toolOutputFailed(output) {
 function taskBlockExpired(task, maxBlockMs, now) {
   if (maxBlockMs == null)
     return false;
-  const blockingSince = task.state === "running" ? task.runningSince : task.terminalAt;
+  if (task.state === "running" && task.toolsInFlight.size > 0)
+    return false;
+  const blockingSince = task.state === "running" ? task.lastActivityAt ?? task.runningSince : task.terminalAt;
   return blockingSince != null && now - blockingSince >= maxBlockMs;
 }
 function sessionIDFromEvent(event) {
@@ -2499,6 +2530,19 @@ class TaskTracker {
     if (status === "idle")
       this.markTerminal(sessionID, "completed", task.parentSessionID);
   }
+  observeChildActivity(sessionID, eventType, data) {
+    const task = this.tasks.get(sessionID);
+    if (!task || task.state !== "running")
+      return;
+    task.lastActivityAt = Date.now();
+    const callID = typeof data.id === "string" ? data.id : undefined;
+    if (!callID)
+      return;
+    if (eventType === "session.tool.called")
+      task.toolsInFlight.add(callID);
+    else if (eventType === "session.tool.success" || eventType === "session.tool.failed")
+      task.toolsInFlight.delete(callID);
+  }
   observeSessionDeleted(sessionID) {
     this.tasks.delete(sessionID);
     for (const task of this.tasks.values()) {
@@ -2523,7 +2567,7 @@ class TaskTracker {
         if (!status)
           continue;
         if (status.state === "running")
-          this.markRunning(sessionID, status.taskID);
+          this.markRunning(sessionID, status.taskID, false);
         else
           this.markTerminal(status.taskID, status.state, sessionID, { resetReconciled: true });
       }
@@ -2553,7 +2597,7 @@ class TaskTracker {
         if (!status)
           continue;
         if (status.state === "running")
-          this.markRunning(parentSessionID, status.taskID);
+          this.markRunning(parentSessionID, status.taskID, false);
         else
           this.markTerminal(status.taskID, status.state, parentSessionID, { resetReconciled: true, terminalAt });
       }
@@ -2613,7 +2657,7 @@ class TaskTracker {
       const status = statuses[childID];
       const statusType = isRecord(status) && typeof status.type === "string" ? status.type : undefined;
       if (statusType === "busy")
-        this.markRunning(parentSessionID, childID);
+        this.markRunning(parentSessionID, childID, false);
       else if (statusType === "idle") {
         if (this.tasks.has(childID))
           this.markTerminal(childID, "completed", parentSessionID);
@@ -2622,15 +2666,19 @@ class TaskTracker {
       }
     }
   }
-  markRunning(parentSessionID, taskID) {
+  markRunning(parentSessionID, taskID, live = true) {
     const existing = this.tasks.get(taskID);
     this.clearSnapshotIdle(parentSessionID, taskID);
+    const now = Date.now();
+    const wasRunning = existing?.state === "running";
     this.tasks.set(taskID, {
       taskID,
       parentSessionID,
       state: "running",
       terminalUnreconciled: false,
-      runningSince: existing?.state === "running" ? existing.runningSince ?? Date.now() : Date.now(),
+      runningSince: wasRunning ? existing.runningSince ?? now : now,
+      lastActivityAt: live || !wasRunning ? now : existing.lastActivityAt ?? now,
+      toolsInFlight: wasRunning ? existing.toolsInFlight : new Set,
       terminalAt: null,
       lastAssistantMessageIDAtTerminal: existing?.lastAssistantMessageIDAtTerminal ?? null
     });
@@ -2653,6 +2701,8 @@ class TaskTracker {
       state,
       terminalUnreconciled: true,
       runningSince: null,
+      lastActivityAt: null,
+      toolsInFlight: new Set,
       terminalAt: options.terminalAt ?? (continuesExistingTerminal ? existing.terminalAt ?? Date.now() : Date.now()),
       lastAssistantMessageIDAtTerminal: continuesExistingTerminal ? existing.lastAssistantMessageIDAtTerminal : this.latestAssistantBySession.get(resolvedParentSessionID)?.id ?? null
     });
@@ -2734,7 +2784,7 @@ async function recordAssistantMessage(sessionID, message, options, evaluateConti
     text,
     outputTokens: outputTokensFromMessage(message) ?? null,
     noProgressTokenThreshold: positiveIntegerOrNull2(options.no_progress_token_threshold),
-    maxNoProgressTurns: positiveIntegerOrNull2(options.max_no_progress_turns),
+    maxNoProgressTurns: nonNegativeIntegerOrNull2(options.max_no_progress_turns),
     evaluateContinuation,
     completedAt: messageCompletedAt(message)
   });
@@ -2941,11 +2991,11 @@ function clearToolAttemptsForSession(attempts, sessionID) {
 var server = async ({ client }, options) => {
   const autoContinue = options?.auto_continue ?? true;
   const deferWhileTasksActive = options?.defer_while_tasks_active ?? true;
-  const maxAutoTurns = positiveIntegerOrNull2(options?.max_auto_turns) ?? DEFAULT_MAX_AUTO_TURNS;
+  const maxAutoTurns = nonNegativeIntegerOrNull2(options?.max_auto_turns) ?? DEFAULT_MAX_AUTO_TURNS;
   const minInterval = nonNegativeIntegerOrNull2(options?.min_continue_interval_seconds) ?? DEFAULT_CONTINUE_INTERVAL_SECONDS;
   const maxTurnTimeMs = timeoutMillisecondsFromSeconds(options?.max_turn_time);
   const maxTaskBlockMs = timeoutMillisecondsFromSeconds(options?.max_task_block_seconds ?? DEFAULT_MAX_TASK_BLOCK_SECONDS);
-  const maxPromptFailures = positiveIntegerOrNull2(options?.max_prompt_failures) ?? DEFAULT_MAX_PROMPT_FAILURES;
+  const maxPromptFailures = nonNegativeIntegerOrNull2(options?.max_prompt_failures) ?? DEFAULT_MAX_PROMPT_FAILURES;
   const registerCommand = options?.register_command ?? true;
   const commandName = commandNameFromOptions(options);
   const locale = resolveLocale(options?.locale);
@@ -3609,11 +3659,12 @@ async function setupV2(context) {
   const options = context.options ?? {};
   const autoContinue = options.auto_continue ?? true;
   const deferWhileTasksActive = options.defer_while_tasks_active ?? true;
-  const maxAutoTurns = positiveIntegerOrNull2(options.max_auto_turns) ?? DEFAULT_MAX_AUTO_TURNS;
+  const maxAutoTurns = nonNegativeIntegerOrNull2(options.max_auto_turns) ?? DEFAULT_MAX_AUTO_TURNS;
   const minInterval = nonNegativeIntegerOrNull2(options.min_continue_interval_seconds) ?? DEFAULT_CONTINUE_INTERVAL_SECONDS;
+  const maxBackoffSeconds = nonNegativeIntegerOrNull2(options.max_backoff_seconds) ?? DEFAULT_MAX_BACKOFF_SECONDS;
   const maxTurnTimeMs = timeoutMillisecondsFromSeconds(options.max_turn_time);
   const maxTaskBlockMs = timeoutMillisecondsFromSeconds(options.max_task_block_seconds ?? DEFAULT_MAX_TASK_BLOCK_SECONDS);
-  const maxPromptFailures = positiveIntegerOrNull2(options.max_prompt_failures) ?? DEFAULT_MAX_PROMPT_FAILURES;
+  const maxPromptFailures = nonNegativeIntegerOrNull2(options.max_prompt_failures) ?? DEFAULT_MAX_PROMPT_FAILURES;
   const registerCommand = options.register_command ?? true;
   const commandName = commandNameFromOptions(options);
   const locale = resolveLocale(options.locale);
@@ -3628,6 +3679,7 @@ async function setupV2(context) {
   const locallyDeliveredPendingSessions = new Set;
   const watchdogRescuedSessions = new Set;
   const toolAttempts = new Map;
+  const turnToolCalls = new Map;
   const explicitResumeRequests = new Set;
   const planAgents = restrictedAgentSet(options);
   const isPlanAgent = (agent) => typeof agent === "string" && planAgents.has(agent.trim().toLowerCase());
@@ -3849,7 +3901,8 @@ async function setupV2(context) {
           text: latestStep.text,
           outputTokens: latestStep.outputTokens,
           noProgressTokenThreshold: positiveIntegerOrNull2(options.no_progress_token_threshold),
-          maxNoProgressTurns: positiveIntegerOrNull2(options.max_no_progress_turns),
+          maxNoProgressTurns: nonNegativeIntegerOrNull2(options.max_no_progress_turns),
+          toolCalls: turnToolCalls.get(sessionID) ?? 0,
           evaluateContinuation: true,
           completedAt: latestStep.completedAt
         });
@@ -3902,14 +3955,16 @@ async function setupV2(context) {
         return;
       if (nativeRetrySessions.has(sessionID))
         return;
-      const goal = await reserveContinuation(sessionID, maxAutoTurns, minInterval);
+      const interval = continuationIntervalSeconds(minInterval, current.noProgressTurns, maxBackoffSeconds);
+      const goal = await reserveContinuation(sessionID, maxAutoTurns, interval);
       if (!goal) {
         const waiting = await getGoalInternal(sessionID);
-        if (waiting?.status === "active" && waiting.pendingAttempt == null && waiting.lastContinuationAt != null && minInterval > 0) {
-          scheduleSettledContinuation(sessionID, continuationDelayFromSnapshot(minInterval, waiting.lastContinuationAt), scheduled != null);
+        if (waiting?.status === "active" && waiting.pendingAttempt == null && waiting.lastContinuationAt != null && interval > 0) {
+          scheduleSettledContinuation(sessionID, continuationDelayFromSnapshot(interval, waiting.lastContinuationAt), scheduled != null);
         }
         return;
       }
+      turnToolCalls.set(sessionID, 0);
       attemptReservedAt = goal.pendingAttempt?.reservedAt ?? Date.now();
       attemptGoalID = goal.id;
       attemptID = goal.pendingAttempt?.id;
@@ -4001,6 +4056,8 @@ async function setupV2(context) {
   async function handleV2Event(event) {
     const data = event.data;
     const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined;
+    if (sessionID)
+      taskTracker.observeChildActivity(sessionID, event.type, data);
     let foreign = false;
     if (context.location && sessionID) {
       if (event.location) {
@@ -4156,6 +4213,7 @@ async function setupV2(context) {
         scheduledContinuations.delete(sessionID);
         taskDeferredSessions.delete(sessionID);
         clearToolAttemptsForSession(toolAttempts, sessionID);
+        turnToolCalls.delete(sessionID);
         taskTracker.observeSessionDeleted(sessionID);
         latestStepBySession.delete(sessionID);
         stepTokenSums.delete(sessionID);
@@ -4220,7 +4278,7 @@ async function setupV2(context) {
           text,
           outputTokens,
           noProgressTokenThreshold: positiveIntegerOrNull2(options.no_progress_token_threshold),
-          maxNoProgressTurns: positiveIntegerOrNull2(options.max_no_progress_turns),
+          maxNoProgressTurns: nonNegativeIntegerOrNull2(options.max_no_progress_turns),
           completedAt: event.created
         });
         await reconcileLocalMarkerAfterProgress(locallyDeliveredPendingSessions, sessionID, afterStep);
@@ -4260,7 +4318,7 @@ async function setupV2(context) {
           text,
           outputTokens,
           noProgressTokenThreshold: positiveIntegerOrNull2(options.no_progress_token_threshold),
-          maxNoProgressTurns: positiveIntegerOrNull2(options.max_no_progress_turns),
+          maxNoProgressTurns: nonNegativeIntegerOrNull2(options.max_no_progress_turns),
           completedAt: event.created
         });
         await reconcileLocalMarkerAfterProgress(locallyDeliveredPendingSessions, sessionID, afterStep);
@@ -4368,6 +4426,9 @@ async function setupV2(context) {
     const sessionID = typeof input.sessionID === "string" ? input.sessionID : undefined;
     if (sessionID)
       markSessionOwnership(sessionID, true);
+    if (sessionID && typeof input.tool === "string" && !GOAL_TOOL_NAMES.has(input.tool.toLowerCase())) {
+      turnToolCalls.set(sessionID, (turnToolCalls.get(sessionID) ?? 0) + 1);
+    }
     const callID = typeof input.id === "string" ? input.id : undefined;
     if (sessionID && callID) {
       const goal = await getGoalInternal(sessionID);
