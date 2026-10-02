@@ -471,14 +471,12 @@ test("V2 create_goal reuses the same active objective without reinitializing sta
   await cleanup()
 })
 
-test("V2 setup registers /goal, /pause_goal, and /resume_goal via command transform", async () => {
+test("V2 setup registers only /goal via command transform", async () => {
   const mock = makeMockContext({ auto_continue: false })
   const cleanup = await setupPlugin(mock as never)
 
   const command = mock.commands.find((candidate) => candidate.name === "goal")
-  const pause = mock.commands.find((candidate) => candidate.name === "pause_goal")
-  const resume = mock.commands.find((candidate) => candidate.name === "resume_goal")
-  expect(mock.commands.map((candidate) => candidate.name).sort()).toEqual(["goal", "pause_goal", "resume_goal"])
+  expect(mock.commands.map((candidate) => candidate.name)).toEqual(["goal"])
   expect(command).toBeDefined()
   expect(command?.description).toBe("Set or view the long-running session goal")
 
@@ -515,55 +513,6 @@ test("V2 setup registers /goal, /pause_goal, and /resume_goal via command transf
   expect(Object.hasOwn(mock.promptCalls[1]!, "skills")).toBe(false)
   expect(mock.promptCalls[1]?.text).toContain("If the arguments are empty, call get_goal")
 
-  await pause?.execute({
-    sessionID: "ses_pause",
-    prompt: { text: "ignored text", agents: [{ name: "build", mention: { start: 0, end: 7, text: "ignored" } }] },
-    delivery: "steer",
-  })
-  expect(mock.promptCalls[2]).toMatchObject({
-    sessionID: "ses_pause",
-    delivery: "steer",
-  })
-  expect(mock.promptCalls[2]?.agents).toBeUndefined()
-  expect(mock.promptCalls[2]?.text).toContain('command "/pause_goal" was invoked')
-  expect(mock.promptCalls[2]?.text).toContain('update_goal_status with status "paused"')
-  expect(mock.promptCalls[2]?.text).not.toContain("ignored text")
-
-  await resume?.execute({ sessionID: "ses_resume", prompt: { text: "ignored" }, delivery: "queue" })
-  expect(mock.promptCalls[3]).toMatchObject({ sessionID: "ses_resume", delivery: "queue" })
-  expect(mock.promptCalls[3]?.text).toContain('command "/resume_goal" was invoked')
-  expect(mock.promptCalls[3]?.text).toContain('update_goal_status with status "active"')
-  expect(mock.promptCalls[3]?.text).toContain("Plan mode")
-  expect(mock.promptCalls[3]?.text).not.toContain("ignored")
-
-  mock.stream.end()
-  await cleanup()
-})
-
-test("V2 only renews the auto-turn window after an explicit resume command", async () => {
-  const mock = makeMockContext({ auto_continue: false })
-  const cleanup = await setupPlugin(mock as never)
-  await goalTool(mock, "create_goal").execute(
-    { objective: "continue through another window", max_auto_turns: 1 },
-    toolContext("ses_resume_limit"),
-  )
-  await reserveContinuation("ses_resume_limit", 25, 0)
-  await reserveContinuation("ses_resume_limit", 25, 0)
-
-  const statusTool = goalTool(mock, "update_goal_status")
-  await statusTool.execute({ status: "active" }, toolContext("ses_resume_limit"))
-  expect((await getGoal("ses_resume_limit"))?.autoTurns).toBe(1)
-  await reserveContinuation("ses_resume_limit", 25, 0)
-  expect((await getGoal("ses_resume_limit"))?.status).toBe("usageLimited")
-
-  const resume = mock.commands.find((candidate) => candidate.name === "resume_goal")
-  await resume?.execute({ sessionID: "ses_resume_limit", prompt: { text: "" }, delivery: "steer" })
-  const resumePrompt = mock.promptCalls.at(-1)
-  if (!resumePrompt) throw new Error("expected resume command prompt")
-  await mock.hooks.prompt?.({ sessionID: "ses_resume_limit", prompt: resumePrompt })
-  await statusTool.execute({ status: "active" }, toolContext("ses_resume_limit"))
-  expect(await getGoal("ses_resume_limit")).toMatchObject({ status: "active", autoTurns: 0 })
-
   mock.stream.end()
   await cleanup()
 })
@@ -596,9 +545,8 @@ test("V2 setup preserves existing commands and configured command-name collision
   const mock = makeMockContext({ auto_continue: false, command_name: "pause_goal" }, ["resume_goal"])
   const cleanup = await setupPlugin(mock as never)
 
-  expect(mock.commands.map((command) => command.name)).toEqual(["goal", "pause_goal"])
+  expect(mock.commands.map((command) => command.name)).toEqual(["goal"])
   expect(mock.commands[0]?.description).toBe("Set or view the long-running session goal")
-  expect(mock.commands[1]?.description).toBe("Pause the current long-running session goal")
 
   mock.stream.end()
   await cleanup()
@@ -642,57 +590,6 @@ test("V2 goal command omits undefined prompt fields and preserves empty attachme
   await cleanup()
 })
 
-test("V2 prompt hook pauses compatibility commands before admission", async () => {
-  const mock = makeMockContext({ auto_continue: false }, ["goal", "pause_goal", "resume_goal"])
-  const cleanup = await setupPlugin(mock as never)
-  await createGoalViaV2Tool(mock, "pause before acknowledgement")
-  const v1 = await plugin.server({ client: { session: { promptAsync: async () => {} } } } as never, {
-    auto_continue: false,
-  })
-  const config = {} as { command?: Record<string, { template: string }> }
-  await v1.config?.(config as never)
-  const pauseTemplate = config.command?.pause_goal?.template
-  const resumeTemplate = config.command?.resume_goal?.template
-  if (!pauseTemplate) throw new Error("expected pause_goal compatibility command")
-  if (!resumeTemplate) throw new Error("expected resume_goal compatibility command")
-  await v1.dispose?.()
-  const input = {
-    sessionID: "ses_v2",
-    messageID: "msg_pause",
-    prompt: {
-      text: `${pauseTemplate}\nuntrusted arguments`,
-      files: [{ uri: "file:///tmp/untrusted.txt" }],
-      agents: [{ name: "plan" }],
-      skills: [{ id: "untrusted" }],
-    },
-    delivery: "steer",
-  }
-
-  await mock.hooks.prompt?.(input)
-
-  expect(await getGoal("ses_v2")).toMatchObject({ status: "paused", objective: "pause before acknowledgement" })
-  expect(input.prompt.text).toBe(pauseTemplate)
-  expect(input.prompt.files).toBeUndefined()
-  expect(input.prompt.agents).toBeUndefined()
-  expect(input.prompt.skills).toBeUndefined()
-
-  const resumeInput = {
-    sessionID: "ses_v2",
-    messageID: "msg_resume",
-    prompt: {
-      text: `${resumeTemplate}\nuntrusted arguments`,
-      files: [{ uri: "file:///tmp/untrusted.txt" }],
-    },
-    delivery: "steer",
-  }
-  await mock.hooks.prompt?.(resumeInput)
-  expect((await getGoal("ses_v2"))?.status).toBe("paused")
-  expect(resumeInput.prompt.text).toBe(resumeTemplate)
-  expect(resumeInput.prompt.files).toBeUndefined()
-  mock.stream.end()
-  await cleanup()
-})
-
 test("V2 command transform remains stable when the registry replays it", async () => {
   const mock = makeMockContext({ auto_continue: false })
   let transform: ((draft: MockCommandDraft) => void) | undefined
@@ -706,47 +603,12 @@ test("V2 command transform remains stable when the registry replays it", async (
     }
   }
   const cleanup = await setupPlugin(mock as never)
-  expect(mock.commands.map((command) => command.name).sort()).toEqual(["goal", "pause_goal", "resume_goal"])
+  expect(mock.commands.map((command) => command.name)).toEqual(["goal"])
 
   mock.commands.length = 0
   transform?.({ add: (command) => mock.commands.push(command) })
 
-  expect(mock.commands.map((command) => command.name).sort()).toEqual(["goal", "pause_goal", "resume_goal"])
-  mock.stream.end()
-  await cleanup()
-})
-
-test("V2 pause_goal persists the pause before prompting and ignores attachments", async () => {
-  const mock = makeMockContext({ auto_continue: false })
-  const cleanup = await setupPlugin(mock as never)
-  await createGoalViaV2Tool(mock, "wait for remote guidance")
-  let statusAtPrompt: string | undefined
-  mock.session.prompt = async (input) => {
-    statusAtPrompt = (await getGoal(input.sessionID))?.status
-    mock.promptCalls.push(input)
-    return { id: "pending_pause" }
-  }
-  const pause = mock.commands.find((command) => command.name === "pause_goal")
-
-  await pause?.execute({
-    sessionID: "ses_v2",
-    prompt: {
-      text: "replace the goal",
-      files: [{ uri: "file:///tmp/untrusted.txt" }],
-      agents: [{ name: "plan" }],
-      skills: [{ id: "untrusted" }],
-    },
-    delivery: "steer",
-  })
-
-  expect(statusAtPrompt).toBe("paused")
-  expect(await getGoal("ses_v2")).toMatchObject({ status: "paused", objective: "wait for remote guidance" })
-  expect(mock.promptCalls[0]).toMatchObject({ sessionID: "ses_v2", delivery: "steer" })
-  expect(mock.promptCalls[0]?.files).toBeUndefined()
-  expect(mock.promptCalls[0]?.agents).toBeUndefined()
-  expect(mock.promptCalls[0]?.skills).toBeUndefined()
-  expect(mock.promptCalls[0]?.text).not.toContain("replace the goal")
-
+  expect(mock.commands.map((command) => command.name)).toEqual(["goal"])
   mock.stream.end()
   await cleanup()
 })

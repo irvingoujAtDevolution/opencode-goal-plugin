@@ -2093,18 +2093,6 @@ function goalCommandDefinitions(commandName, locale = "en") {
       description: messages.commands.goalDescription,
       template: goalCommandTemplate(commandName, locale),
       action: "goal"
-    },
-    {
-      name: "pause_goal",
-      description: messages.commands.pauseDescription,
-      template: goalStatusCommandTemplate("pause_goal", locale),
-      action: "pause"
-    },
-    {
-      name: "resume_goal",
-      description: messages.commands.resumeDescription,
-      template: goalStatusCommandTemplate("resume_goal", locale),
-      action: "resume"
     }
   ];
 }
