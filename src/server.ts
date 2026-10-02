@@ -54,7 +54,6 @@ type Options = {
   max_goal_duration_seconds?: number
   no_progress_token_threshold?: number
   max_no_progress_turns?: number
-  max_backoff_seconds?: number
   restricted_agents?: string[]
   allow_goal_execution_from_plan?: boolean
   max_objective_chars?: number
@@ -82,7 +81,6 @@ type UpdateGoalArgs =
 const DEFAULT_MAX_AUTO_TURNS = 25
 const DEFAULT_CONTINUE_INTERVAL_SECONDS = 3
 const DEFAULT_MAX_PROMPT_FAILURES = 3
-const DEFAULT_MAX_BACKOFF_SECONDS = 600
 const DEFAULT_COMMAND_NAME = "goal"
 const DEFAULT_RESTRICTED_AGENTS = ["plan"]
 const TASK_SETTLE_DELAY_MS = 25
@@ -96,21 +94,6 @@ const TRANSPORT_ERROR_PATTERN =
   /\b(?:network|fetch|socket|connect|connection|timeout|timed out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|transport|stream|websocket|offline|internet|request failed|proxy)\b/i
 const NON_TRANSPORT_TERMINAL_PATTERN = /\b(?:abort(?:ed)?|interrupt(?:ed|ion)?)\b/i
 const NON_PROGRESS_TOOLS = new Set(["get_goal", "get_goal_history", "list_all_goals"])
-// Calling the goal tools themselves never advances the objective, so they do
-// not count as work when judging whether a continuation turn made progress.
-const GOAL_TOOL_NAMES = new Set([
-  "clear_goal",
-  "create_goal",
-  "get_goal",
-  "get_goal_history",
-  "list_all_goals",
-  "replace_goal",
-  "set_goal",
-  "stop_goal",
-  "update_goal",
-  "update_goal_objective",
-  "update_goal_status",
-])
 const TASK_TERMINAL_STATES = new Set<TaskState>(["completed", "error", "cancelled"])
 const activeContinuations = new Set<string>()
 
@@ -593,14 +576,6 @@ function continuationDelayFromSnapshot(minIntervalSeconds: number, lastContinuat
   // lastContinuationAt is floor(seconds), so include the remainder of that
   // second to guarantee reserveContinuation cannot wake too early and wedge.
   return Math.max(0, (lastContinuationAt + minIntervalSeconds + 1) * 1000 - now) + RETRY_SETTLE_MS
-}
-
-// Consecutive continuation turns that made no progress double the wait before
-// the next one, up to maxBackoffSeconds, instead of re-prompting at full speed.
-function continuationIntervalSeconds(minIntervalSeconds: number, noProgressTurns: number, maxBackoffSeconds: number) {
-  if (noProgressTurns <= 0 || maxBackoffSeconds <= 0) return minIntervalSeconds
-  const backoff = Math.max(minIntervalSeconds, 1) * 2 ** Math.min(noProgressTurns, 30)
-  return Math.max(minIntervalSeconds, Math.min(maxBackoffSeconds, backoff))
 }
 
 function pendingAttemptOf(goal: InternalGoalSnapshot | null): PendingAttempt | null {
@@ -2154,7 +2129,6 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
   const deferWhileTasksActive = options.defer_while_tasks_active ?? true
   const maxAutoTurns = nonNegativeIntegerOrNull(options.max_auto_turns) ?? DEFAULT_MAX_AUTO_TURNS
   const minInterval = nonNegativeIntegerOrNull(options.min_continue_interval_seconds) ?? DEFAULT_CONTINUE_INTERVAL_SECONDS
-  const maxBackoffSeconds = nonNegativeIntegerOrNull(options.max_backoff_seconds) ?? DEFAULT_MAX_BACKOFF_SECONDS
   const maxTurnTimeMs = timeoutMillisecondsFromSeconds(options.max_turn_time)
   const maxTaskBlockMs = timeoutMillisecondsFromSeconds(
     options.max_task_block_seconds ?? DEFAULT_MAX_TASK_BLOCK_SECONDS,
@@ -2176,10 +2150,6 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
   // See the V1 comment: pending-attempt id captured at tool-call start so a
   // delayed tool output cannot clear a newer pending attempt.
   const toolAttempts = new Map<string, string | null>()
-  // Non-goal tool calls since the latest continuation was reserved. A
-  // continuation turn that called no tools made no progress, however much
-  // text it produced (for example a reworded "still waiting" message).
-  const turnToolCalls = new Map<string, number>()
   const explicitResumeRequests = new Set<string>()
   const planAgents = restrictedAgentSet(options)
   const isPlanAgent = (agent: unknown) => typeof agent === "string" && planAgents.has(agent.trim().toLowerCase())
@@ -2409,7 +2379,6 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
           outputTokens: latestStep.outputTokens,
           noProgressTokenThreshold: positiveIntegerOrNull(options.no_progress_token_threshold),
           maxNoProgressTurns: nonNegativeIntegerOrNull(options.max_no_progress_turns),
-          toolCalls: turnToolCalls.get(sessionID) ?? 0,
           evaluateContinuation: true,
           completedAt: latestStep.completedAt,
         })
@@ -2466,23 +2435,21 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
       if (!autoContinue) return
       if (nativeRetrySessions.has(sessionID)) return
 
-      const interval = continuationIntervalSeconds(minInterval, current.noProgressTurns, maxBackoffSeconds)
-      const goal = await reserveContinuation(sessionID, maxAutoTurns, interval)
+      const goal = await reserveContinuation(sessionID, maxAutoTurns, minInterval)
       if (!goal) {
         // A fast execution can settle before the minimum interval expires.
         // There may be no further idle event, so retain a timed wake-up rather
         // than dropping the only continuation signal.
         const waiting = await getGoalInternal(sessionID)
-        if (waiting?.status === "active" && waiting.pendingAttempt == null && waiting.lastContinuationAt != null && interval > 0) {
+        if (waiting?.status === "active" && waiting.pendingAttempt == null && waiting.lastContinuationAt != null && minInterval > 0) {
           scheduleSettledContinuation(
             sessionID,
-            continuationDelayFromSnapshot(interval, waiting.lastContinuationAt),
+            continuationDelayFromSnapshot(minInterval, waiting.lastContinuationAt),
             scheduled != null,
           )
         }
         return
       }
-      turnToolCalls.set(sessionID, 0)
       attemptReservedAt = goal.pendingAttempt?.reservedAt ?? Date.now()
       attemptGoalID = goal.id
       attemptID = goal.pendingAttempt?.id
@@ -2800,7 +2767,6 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
         scheduledContinuations.delete(sessionID)
         taskDeferredSessions.delete(sessionID)
         clearToolAttemptsForSession(toolAttempts, sessionID)
-        turnToolCalls.delete(sessionID)
         taskTracker.observeSessionDeleted(sessionID)
         latestStepBySession.delete(sessionID)
         stepTokenSums.delete(sessionID)
@@ -3023,9 +2989,6 @@ async function setupV2(context: PluginV2.Plugin.Context): Promise<PluginV2.Plugi
       const sessionID = typeof input.sessionID === "string" ? input.sessionID : undefined
       // Tool execution only happens in the session's owning location.
       if (sessionID) markSessionOwnership(sessionID, true)
-      if (sessionID && typeof input.tool === "string" && !GOAL_TOOL_NAMES.has(input.tool.toLowerCase())) {
-        turnToolCalls.set(sessionID, (turnToolCalls.get(sessionID) ?? 0) + 1)
-      }
       const callID = typeof input.id === "string" ? input.id : undefined
       if (sessionID && callID) {
         const goal = await getGoalInternal(sessionID)

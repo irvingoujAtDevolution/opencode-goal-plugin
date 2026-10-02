@@ -1558,63 +1558,6 @@ test("V2 a background subagent launch defers continuation until the child finish
   await cleanup()
 })
 
-async function finishTextOnlyTurn(mock: MockContext, messageID: string, text: string) {
-  mock.stream.push({ type: "session.execution.started", created: Date.now(), data: { sessionID: "ses_v2" } })
-  mock.stream.push({ type: "session.step.started", created: Date.now(), data: { sessionID: "ses_v2", assistantMessageID: messageID, agent: "build" } })
-  mock.stream.push({ type: "session.text.ended", created: Date.now(), data: { sessionID: "ses_v2", assistantMessageID: messageID, text } })
-  mock.stream.push({ type: "session.step.ended", created: Date.now(), data: { sessionID: "ses_v2", assistantMessageID: messageID, tokens: { output: 120 } } })
-  await mock.stream.push({ type: "session.execution.succeeded", created: Date.now(), data: { sessionID: "ses_v2" } })
-}
-
-test("V2 continuation turns without tool calls back off instead of pausing when max_no_progress_turns is 0", async () => {
-  const mock = makeMockContext({ min_continue_interval_seconds: 1, max_no_progress_turns: 0, max_backoff_seconds: 2 })
-  const cleanup = await setupPlugin(mock as never)
-  await createGoalViaV2Tool(mock, "keep going without spinning")
-  await mock.stream.push({ type: "session.execution.succeeded", created: Date.now(), data: { sessionID: "ses_v2" } })
-  expect(mock.promptCalls).toHaveLength(1)
-  const first = (await getGoal("ses_v2"))!.lastContinuationAt!
-
-  // Long, reworded "still waiting" replies used to count as progress because
-  // they cleared the output-token threshold and changed the text.
-  await finishTextOnlyTurn(mock, "msg_wait_1", "Both agents are still running and neither has reported back yet.")
-  await waitFor(() => mock.promptCalls.length === 2, 6_000)
-  const second = (await getGoal("ses_v2"))!.lastContinuationAt!
-  expect(second - first).toBeGreaterThanOrEqual(2)
-
-  await finishTextOnlyTurn(mock, "msg_wait_2", "Still waiting; nothing new has come in from either agent.")
-  await waitFor(() => mock.promptCalls.length === 3, 6_000)
-  const goal = (await getGoal("ses_v2"))!
-  expect(goal.lastContinuationAt! - second).toBeGreaterThanOrEqual(2)
-  expect(goal.status).toBe("active")
-  expect(goal.noProgressTurns).toBe(2)
-
-  mock.stream.end()
-  await cleanup()
-}, 20_000)
-
-test("V2 a continuation turn that calls tools counts as progress", async () => {
-  const mock = makeMockContext({ min_continue_interval_seconds: 0, max_no_progress_turns: 1 })
-  const cleanup = await setupPlugin(mock as never)
-  await createGoalViaV2Tool(mock, "do real work every turn")
-  await mock.stream.push({ type: "session.execution.succeeded", created: Date.now(), data: { sessionID: "ses_v2" } })
-  expect(mock.promptCalls).toHaveLength(1)
-
-  await mock.hooks["execute.before"]!({ tool: "bash", sessionID: "ses_v2", id: "call_build" })
-  await mock.hooks["execute.before"]!({ tool: "get_goal", sessionID: "ses_v2", id: "call_goal" })
-  await finishTextOnlyTurn(mock, "msg_work", "Ran the build.")
-  await waitFor(() => mock.promptCalls.length === 2)
-  expect((await getGoal("ses_v2"))?.noProgressTurns).toBe(0)
-
-  // Calling only goal tools is not work: with a ceiling of 1 the goal pauses.
-  await mock.hooks["execute.before"]!({ tool: "get_goal", sessionID: "ses_v2", id: "call_goal_2" })
-  await finishTextOnlyTurn(mock, "msg_idle", "Checked the goal state again.")
-  await waitFor(async () => (await getGoal("ses_v2"))?.status === "paused")
-  expect(mock.promptCalls).toHaveLength(2)
-
-  mock.stream.end()
-  await cleanup()
-})
-
 test("V2 max_auto_turns 0 never limits auto-continuation", async () => {
   const mock = makeMockContext({ min_continue_interval_seconds: 0, max_auto_turns: 0 })
   const cleanup = await setupPlugin(mock as never)

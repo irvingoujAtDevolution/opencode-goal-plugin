@@ -1013,8 +1013,7 @@ async function recordAssistantProgress(sessionID, input) {
       goal.pendingAttempt = null;
       const lowOutput = outputTokens > 0 && outputTokens < (threshold ?? DEFAULT_NO_PROGRESS_TOKEN_THRESHOLD);
       const changedSinceContinuation = Boolean(summary && summary !== goal.continuationBaselineSummary);
-      const noProgress = input.toolCalls != null ? input.toolCalls <= 0 : lowOutput && !changedSinceContinuation;
-      if (noProgress) {
+      if (lowOutput && !changedSinceContinuation) {
         goal.noProgressTurns += 1;
         if (maxNoProgressTurns && goal.noProgressTurns >= maxNoProgressTurns) {
           accountWallClock(goal);
@@ -1690,6 +1689,12 @@ var EVIDENCE_INSTRUCTIONS_EN = `Work from evidence:
 - Inspect the current state before relying on prior conversation context.
 - Improve, replace, or remove existing work as needed to satisfy the actual objective.
 
+No-progress check:
+- Classify the previous goal turn as progress, a verified wait, or no progress. Progress changes authoritative state, completes work, or yields evidence that changes the next action; status restatements and unexecuted plans are no progress.
+- A verified wait polls a specific process, session, job, or tool handle confirmed live now. Conversation, intent, prior output, or a lock or state file alone is insufficient. Treat work as stopped only when authoritative state says it is terminal or its handle is missing.
+- Delegated subagents report back on their own when they finish. Do not end a turn only to say that you are still waiting; do other useful work toward the objective, or block on the work yourself.
+- Revalidate a no-progress turn and take the next available safe action. Treat equivalent blockers as the same condition across turns even when their wording changes.
+
 Fidelity:
 - Optimize each turn for movement toward the requested end state, not the smallest stable-looking subset.
 - Do not substitute a narrower, safer, smaller, merely compatible, or easier-to-test solution because it is more likely to pass current tests.
@@ -1703,14 +1708,20 @@ Completion audit:
 - Treat uncertainty, missing evidence, indirect evidence, or weak coverage as not achieved.
 
 Blocked audit:
-- Do not call update_goal with status "unmet" merely because work is hard, slow, uncertain, incomplete, or would benefit from clarification.
-- Use status "unmet" only when you are truly at an impasse and cannot make meaningful progress without user input or an external-state change.
+- Do not call update_goal with status "unmet" the first time a blocker appears, or merely because work is hard, slow, uncertain, incomplete, or would benefit from clarification.
+- Use status "unmet" only when the same blocking condition has repeated for at least three consecutive goal turns and you truly cannot make meaningful progress without user input or an external-state change.
 
 Do not rely on intent, partial progress, elapsed effort, memory of earlier work, or a plausible final answer as proof of completion. Only call update_goal with status "complete" when the objective has actually been achieved and no required work remains, and include concise evidence. If the objective is impossible or blocked by missing external input, call update_goal with status "unmet" and include the blocker.`;
 var EVIDENCE_INSTRUCTIONS_ZH_CN = `\u4EE5\u8BC1\u636E\u4E3A\u51C6\uFF1A
 - \u5C06\u5F53\u524D\u5DE5\u4F5C\u6811\u548C\u5916\u90E8\u72B6\u6001\u89C6\u4E3A\u6743\u5A01\u4E8B\u5B9E\u3002
 - \u5728\u4F9D\u8D56\u4E4B\u524D\u7684\u5BF9\u8BDD\u4E0A\u4E0B\u6587\u524D\uFF0C\u5148\u68C0\u67E5\u5F53\u524D\u5B9E\u9645\u72B6\u6001\u3002
 - \u4E3A\u6EE1\u8DB3\u771F\u5B9E\u76EE\u6807\uFF0C\u53EF\u4EE5\u6309\u9700\u6539\u8FDB\u3001\u66FF\u6362\u6216\u5220\u9664\u5DF2\u6709\u5DE5\u4F5C\u3002
+
+\u65E0\u8FDB\u5C55\u68C0\u67E5\uFF1A
+- \u628A\u4E0A\u4E00\u8F6E\u76EE\u6807\u5DE5\u4F5C\u5F52\u4E3A\u4E09\u7C7B\u4E4B\u4E00\uFF1A\u6709\u8FDB\u5C55\u3001\u7ECF\u8FC7\u6838\u5B9E\u7684\u7B49\u5F85\u3001\u65E0\u8FDB\u5C55\u3002\u6709\u8FDB\u5C55\u6307\u6539\u53D8\u4E86\u6743\u5A01\u72B6\u6001\u3001\u5B8C\u6210\u4E86\u5DE5\u4F5C\uFF0C\u6216\u62FF\u5230\u4E86\u4F1A\u6539\u53D8\u4E0B\u4E00\u6B65\u884C\u52A8\u7684\u8BC1\u636E\uFF1B\u590D\u8FF0\u73B0\u72B6\u548C\u6CA1\u6709\u6267\u884C\u7684\u8BA1\u5212\u90FD\u7B97\u65E0\u8FDB\u5C55\u3002
+- \u7ECF\u8FC7\u6838\u5B9E\u7684\u7B49\u5F85\uFF0C\u5FC5\u987B\u67E5\u8BE2\u4E00\u4E2A\u5F53\u524D\u786E\u8BA4\u4ECD\u5728\u8FD0\u884C\u7684\u5177\u4F53\u8FDB\u7A0B\u3001\u4F1A\u8BDD\u3001\u4EFB\u52A1\u6216\u5DE5\u5177\u53E5\u67C4\u3002\u4EC5\u51ED\u5BF9\u8BDD\u3001\u610F\u56FE\u3001\u4E4B\u524D\u7684\u8F93\u51FA\u3001\u9501\u6587\u4EF6\u6216\u72B6\u6001\u6587\u4EF6\u90FD\u4E0D\u591F\u3002\u53EA\u6709\u6743\u5A01\u72B6\u6001\u663E\u793A\u5B83\u5DF2\u7ED3\u675F\u6216\u53E5\u67C4\u5DF2\u4E0D\u5B58\u5728\u65F6\uFF0C\u624D\u89C6\u4E3A\u5DF2\u505C\u6B62\u3002
+- \u6D3E\u51FA\u7684\u5B50\u4EE3\u7406\u7ED3\u675F\u540E\u4F1A\u81EA\u52A8\u56DE\u62A5\u7ED3\u679C\u3002\u4E0D\u8981\u53EA\u4E3A\u4E86\u8BF4"\u8FD8\u5728\u7B49"\u5C31\u7ED3\u675F\u672C\u8F6E\uFF1B\u53BB\u505A\u5176\u4ED6\u63A8\u8FDB\u76EE\u6807\u7684\u6709\u7528\u5DE5\u4F5C\uFF0C\u6216\u8005\u81EA\u5DF1\u963B\u585E\u7B49\u5F85\u8FD9\u9879\u5DE5\u4F5C\u3002
+- \u5BF9\u65E0\u8FDB\u5C55\u7684\u4E00\u8F6E\u91CD\u65B0\u6838\u5B9E\uFF0C\u5E76\u91C7\u53D6\u4E0B\u4E00\u4E2A\u53EF\u7528\u7684\u5B89\u5168\u884C\u52A8\u3002\u5373\u4F7F\u63AA\u8F9E\u53D8\u4E86\uFF0C\u540C\u4E00\u4E2A\u963B\u585E\u4E5F\u89C6\u4E3A\u540C\u4E00\u4E2A\u6761\u4EF6\u3002
 
 \u5FE0\u5B9E\u6027\uFF1A
 - \u6BCF\u4E00\u8F6E\u90FD\u5E94\u671D\u7528\u6237\u8981\u6C42\u7684\u6700\u7EC8\u72B6\u6001\u63A8\u8FDB\uFF0C\u800C\u4E0D\u662F\u53EA\u5B8C\u6210\u4E00\u4E2A\u770B\u8D77\u6765\u7A33\u5B9A\u7684\u6700\u5C0F\u5B50\u96C6\u3002
@@ -1725,8 +1736,8 @@ var EVIDENCE_INSTRUCTIONS_ZH_CN = `\u4EE5\u8BC1\u636E\u4E3A\u51C6\uFF1A
 - \u4E0D\u786E\u5B9A\u3001\u7F3A\u5931\u8BC1\u636E\u3001\u95F4\u63A5\u8BC1\u636E\u6216\u8986\u76D6\u4E0D\u8DB3\u90FD\u89C6\u4E3A\u5C1A\u672A\u8FBE\u6210\u3002
 
 \u963B\u585E\u5BA1\u8BA1\uFF1A
-- \u4E0D\u8981\u4EC5\u56E0\u4E3A\u5DE5\u4F5C\u56F0\u96BE\u3001\u7F13\u6162\u3001\u4E0D\u786E\u5B9A\u3001\u5C1A\u672A\u5B8C\u6210\u6216\u9002\u5408\u6F84\u6E05\uFF0C\u5C31\u8C03\u7528 update_goal \u5E76\u5C06 status \u8BBE\u4E3A "unmet"\u3002
-- \u53EA\u6709\u771F\u6B63\u9677\u5165\u65E0\u6CD5\u7EE7\u7EED\u7684\u72B6\u6001\uFF0C\u5E76\u4E14\u6CA1\u6709\u7528\u6237\u8F93\u5165\u6216\u5916\u90E8\u72B6\u6001\u53D8\u5316\u5C31\u65E0\u6CD5\u53D6\u5F97\u6709\u610F\u4E49\u7684\u8FDB\u5C55\u65F6\uFF0C\u624D\u80FD\u4F7F\u7528 "unmet"\u3002
+- \u7B2C\u4E00\u6B21\u9047\u5230\u963B\u585E\u65F6\uFF0C\u4E0D\u8981\u8C03\u7528 update_goal \u5E76\u5C06 status \u8BBE\u4E3A "unmet"\uFF1B\u4E5F\u4E0D\u8981\u4EC5\u56E0\u4E3A\u5DE5\u4F5C\u56F0\u96BE\u3001\u7F13\u6162\u3001\u4E0D\u786E\u5B9A\u3001\u5C1A\u672A\u5B8C\u6210\u6216\u9002\u5408\u6F84\u6E05\u5C31\u8FD9\u6837\u505A\u3002
+- \u53EA\u6709\u540C\u4E00\u4E2A\u963B\u585E\u6761\u4EF6\u8FDE\u7EED\u51FA\u73B0\u81F3\u5C11\u4E09\u8F6E\u76EE\u6807\u5DE5\u4F5C\uFF0C\u4E14\u6CA1\u6709\u7528\u6237\u8F93\u5165\u6216\u5916\u90E8\u72B6\u6001\u53D8\u5316\u5C31\u786E\u5B9E\u65E0\u6CD5\u53D6\u5F97\u6709\u610F\u4E49\u8FDB\u5C55\u65F6\uFF0C\u624D\u80FD\u4F7F\u7528 "unmet"\u3002
 
 \u4E0D\u8981\u628A\u610F\u56FE\u3001\u90E8\u5206\u8FDB\u5C55\u3001\u6295\u5165\u65F6\u95F4\u3001\u5BF9\u65E9\u5148\u5DE5\u4F5C\u7684\u8BB0\u5FC6\u6216\u770B\u4F3C\u5408\u7406\u7684\u6700\u7EC8\u56DE\u7B54\u5F53\u4F5C\u5B8C\u6210\u8BC1\u636E\u3002
 \u53EA\u6709\u76EE\u6807\u786E\u5B9E\u5DF2\u7ECF\u8FBE\u6210\u4E14\u6CA1\u6709\u5269\u4F59\u5FC5\u9700\u5DE5\u4F5C\u65F6\uFF0C\u624D\u80FD\u8C03\u7528 update_goal \u5E76\u5C06 status \u8BBE\u4E3A "complete"\uFF0C\u540C\u65F6\u63D0\u4F9B\u7B80\u6D01\u8BC1\u636E\u3002
@@ -1922,7 +1933,6 @@ Preserve the goal objective, status, elapsed time, budget usage, latest checkpoi
 var DEFAULT_MAX_AUTO_TURNS = 25;
 var DEFAULT_CONTINUE_INTERVAL_SECONDS = 3;
 var DEFAULT_MAX_PROMPT_FAILURES = 3;
-var DEFAULT_MAX_BACKOFF_SECONDS = 600;
 var DEFAULT_COMMAND_NAME = "goal";
 var DEFAULT_RESTRICTED_AGENTS = ["plan"];
 var TASK_SETTLE_DELAY_MS = 25;
@@ -1935,19 +1945,6 @@ var RETRY_SETTLE_MS = 25;
 var TRANSPORT_ERROR_PATTERN = /\b(?:network|fetch|socket|connect|connection|timeout|timed out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|transport|stream|websocket|offline|internet|request failed|proxy)\b/i;
 var NON_TRANSPORT_TERMINAL_PATTERN = /\b(?:abort(?:ed)?|interrupt(?:ed|ion)?)\b/i;
 var NON_PROGRESS_TOOLS = new Set(["get_goal", "get_goal_history", "list_all_goals"]);
-var GOAL_TOOL_NAMES = new Set([
-  "clear_goal",
-  "create_goal",
-  "get_goal",
-  "get_goal_history",
-  "list_all_goals",
-  "replace_goal",
-  "set_goal",
-  "stop_goal",
-  "update_goal",
-  "update_goal_objective",
-  "update_goal_status"
-]);
 var TASK_TERMINAL_STATES = new Set(["completed", "error", "cancelled"]);
 var activeContinuations = new Set;
 function restrictedAgentSet(options) {
@@ -2358,12 +2355,6 @@ function continuationDelayFromSnapshot(minIntervalSeconds, lastContinuationAt, n
   if (lastContinuationAt == null)
     return RETRY_SETTLE_MS;
   return Math.max(0, (lastContinuationAt + minIntervalSeconds + 1) * 1000 - now) + RETRY_SETTLE_MS;
-}
-function continuationIntervalSeconds(minIntervalSeconds, noProgressTurns, maxBackoffSeconds) {
-  if (noProgressTurns <= 0 || maxBackoffSeconds <= 0)
-    return minIntervalSeconds;
-  const backoff = Math.max(minIntervalSeconds, 1) * 2 ** Math.min(noProgressTurns, 30);
-  return Math.max(minIntervalSeconds, Math.min(maxBackoffSeconds, backoff));
 }
 function pendingAttemptOf(goal) {
   return goal?.pendingAttempt ?? null;
@@ -3661,7 +3652,6 @@ async function setupV2(context) {
   const deferWhileTasksActive = options.defer_while_tasks_active ?? true;
   const maxAutoTurns = nonNegativeIntegerOrNull2(options.max_auto_turns) ?? DEFAULT_MAX_AUTO_TURNS;
   const minInterval = nonNegativeIntegerOrNull2(options.min_continue_interval_seconds) ?? DEFAULT_CONTINUE_INTERVAL_SECONDS;
-  const maxBackoffSeconds = nonNegativeIntegerOrNull2(options.max_backoff_seconds) ?? DEFAULT_MAX_BACKOFF_SECONDS;
   const maxTurnTimeMs = timeoutMillisecondsFromSeconds(options.max_turn_time);
   const maxTaskBlockMs = timeoutMillisecondsFromSeconds(options.max_task_block_seconds ?? DEFAULT_MAX_TASK_BLOCK_SECONDS);
   const maxPromptFailures = nonNegativeIntegerOrNull2(options.max_prompt_failures) ?? DEFAULT_MAX_PROMPT_FAILURES;
@@ -3679,7 +3669,6 @@ async function setupV2(context) {
   const locallyDeliveredPendingSessions = new Set;
   const watchdogRescuedSessions = new Set;
   const toolAttempts = new Map;
-  const turnToolCalls = new Map;
   const explicitResumeRequests = new Set;
   const planAgents = restrictedAgentSet(options);
   const isPlanAgent = (agent) => typeof agent === "string" && planAgents.has(agent.trim().toLowerCase());
@@ -3902,7 +3891,6 @@ async function setupV2(context) {
           outputTokens: latestStep.outputTokens,
           noProgressTokenThreshold: positiveIntegerOrNull2(options.no_progress_token_threshold),
           maxNoProgressTurns: nonNegativeIntegerOrNull2(options.max_no_progress_turns),
-          toolCalls: turnToolCalls.get(sessionID) ?? 0,
           evaluateContinuation: true,
           completedAt: latestStep.completedAt
         });
@@ -3955,16 +3943,14 @@ async function setupV2(context) {
         return;
       if (nativeRetrySessions.has(sessionID))
         return;
-      const interval = continuationIntervalSeconds(minInterval, current.noProgressTurns, maxBackoffSeconds);
-      const goal = await reserveContinuation(sessionID, maxAutoTurns, interval);
+      const goal = await reserveContinuation(sessionID, maxAutoTurns, minInterval);
       if (!goal) {
         const waiting = await getGoalInternal(sessionID);
-        if (waiting?.status === "active" && waiting.pendingAttempt == null && waiting.lastContinuationAt != null && interval > 0) {
-          scheduleSettledContinuation(sessionID, continuationDelayFromSnapshot(interval, waiting.lastContinuationAt), scheduled != null);
+        if (waiting?.status === "active" && waiting.pendingAttempt == null && waiting.lastContinuationAt != null && minInterval > 0) {
+          scheduleSettledContinuation(sessionID, continuationDelayFromSnapshot(minInterval, waiting.lastContinuationAt), scheduled != null);
         }
         return;
       }
-      turnToolCalls.set(sessionID, 0);
       attemptReservedAt = goal.pendingAttempt?.reservedAt ?? Date.now();
       attemptGoalID = goal.id;
       attemptID = goal.pendingAttempt?.id;
@@ -4213,7 +4199,6 @@ async function setupV2(context) {
         scheduledContinuations.delete(sessionID);
         taskDeferredSessions.delete(sessionID);
         clearToolAttemptsForSession(toolAttempts, sessionID);
-        turnToolCalls.delete(sessionID);
         taskTracker.observeSessionDeleted(sessionID);
         latestStepBySession.delete(sessionID);
         stepTokenSums.delete(sessionID);
@@ -4426,9 +4411,6 @@ async function setupV2(context) {
     const sessionID = typeof input.sessionID === "string" ? input.sessionID : undefined;
     if (sessionID)
       markSessionOwnership(sessionID, true);
-    if (sessionID && typeof input.tool === "string" && !GOAL_TOOL_NAMES.has(input.tool.toLowerCase())) {
-      turnToolCalls.set(sessionID, (turnToolCalls.get(sessionID) ?? 0) + 1);
-    }
     const callID = typeof input.id === "string" ? input.id : undefined;
     if (sessionID && callID) {
       const goal = await getGoalInternal(sessionID);

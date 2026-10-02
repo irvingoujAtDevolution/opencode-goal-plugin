@@ -35,6 +35,12 @@ const EVIDENCE_INSTRUCTIONS_EN = `Work from evidence:
 - Inspect the current state before relying on prior conversation context.
 - Improve, replace, or remove existing work as needed to satisfy the actual objective.
 
+No-progress check:
+- Classify the previous goal turn as progress, a verified wait, or no progress. Progress changes authoritative state, completes work, or yields evidence that changes the next action; status restatements and unexecuted plans are no progress.
+- A verified wait polls a specific process, session, job, or tool handle confirmed live now. Conversation, intent, prior output, or a lock or state file alone is insufficient. Treat work as stopped only when authoritative state says it is terminal or its handle is missing.
+- Delegated subagents report back on their own when they finish. Do not end a turn only to say that you are still waiting; do other useful work toward the objective, or block on the work yourself.
+- Revalidate a no-progress turn and take the next available safe action. Treat equivalent blockers as the same condition across turns even when their wording changes.
+
 Fidelity:
 - Optimize each turn for movement toward the requested end state, not the smallest stable-looking subset.
 - Do not substitute a narrower, safer, smaller, merely compatible, or easier-to-test solution because it is more likely to pass current tests.
@@ -48,8 +54,8 @@ Completion audit:
 - Treat uncertainty, missing evidence, indirect evidence, or weak coverage as not achieved.
 
 Blocked audit:
-- Do not call update_goal with status "unmet" merely because work is hard, slow, uncertain, incomplete, or would benefit from clarification.
-- Use status "unmet" only when you are truly at an impasse and cannot make meaningful progress without user input or an external-state change.
+- Do not call update_goal with status "unmet" the first time a blocker appears, or merely because work is hard, slow, uncertain, incomplete, or would benefit from clarification.
+- Use status "unmet" only when the same blocking condition has repeated for at least three consecutive goal turns and you truly cannot make meaningful progress without user input or an external-state change.
 
 Do not rely on intent, partial progress, elapsed effort, memory of earlier work, or a plausible final answer as proof of completion. Only call update_goal with status "complete" when the objective has actually been achieved and no required work remains, and include concise evidence. If the objective is impossible or blocked by missing external input, call update_goal with status "unmet" and include the blocker.`
 
@@ -57,6 +63,12 @@ const EVIDENCE_INSTRUCTIONS_ZH_CN = `以证据为准：
 - 将当前工作树和外部状态视为权威事实。
 - 在依赖之前的对话上下文前，先检查当前实际状态。
 - 为满足真实目标，可以按需改进、替换或删除已有工作。
+
+无进展检查：
+- 把上一轮目标工作归为三类之一：有进展、经过核实的等待、无进展。有进展指改变了权威状态、完成了工作，或拿到了会改变下一步行动的证据；复述现状和没有执行的计划都算无进展。
+- 经过核实的等待，必须查询一个当前确认仍在运行的具体进程、会话、任务或工具句柄。仅凭对话、意图、之前的输出、锁文件或状态文件都不够。只有权威状态显示它已结束或句柄已不存在时，才视为已停止。
+- 派出的子代理结束后会自动回报结果。不要只为了说"还在等"就结束本轮；去做其他推进目标的有用工作，或者自己阻塞等待这项工作。
+- 对无进展的一轮重新核实，并采取下一个可用的安全行动。即使措辞变了，同一个阻塞也视为同一个条件。
 
 忠实性：
 - 每一轮都应朝用户要求的最终状态推进，而不是只完成一个看起来稳定的最小子集。
@@ -71,8 +83,8 @@ const EVIDENCE_INSTRUCTIONS_ZH_CN = `以证据为准：
 - 不确定、缺失证据、间接证据或覆盖不足都视为尚未达成。
 
 阻塞审计：
-- 不要仅因为工作困难、缓慢、不确定、尚未完成或适合澄清，就调用 update_goal 并将 status 设为 "unmet"。
-- 只有真正陷入无法继续的状态，并且没有用户输入或外部状态变化就无法取得有意义的进展时，才能使用 "unmet"。
+- 第一次遇到阻塞时，不要调用 update_goal 并将 status 设为 "unmet"；也不要仅因为工作困难、缓慢、不确定、尚未完成或适合澄清就这样做。
+- 只有同一个阻塞条件连续出现至少三轮目标工作，且没有用户输入或外部状态变化就确实无法取得有意义进展时，才能使用 "unmet"。
 
 不要把意图、部分进展、投入时间、对早先工作的记忆或看似合理的最终回答当作完成证据。
 只有目标确实已经达成且没有剩余必需工作时，才能调用 update_goal 并将 status 设为 "complete"，同时提供简洁证据。

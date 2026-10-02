@@ -52,12 +52,6 @@ export type AssistantProgressInput = {
   noProgressTokenThreshold?: number | null
   /** 0 never pauses for lack of progress. */
   maxNoProgressTurns?: number | null
-  /**
-   * Non-goal tool calls made during the continuation turn. When provided, it
-   * alone decides progress: a turn that called no tools made none, however
-   * much text it produced.
-   */
-  toolCalls?: number
   evaluateContinuation?: boolean
   /** Millisecond completedAt of the assistant message, for correlating progress to the current attempt. */
   completedAt?: number | null
@@ -1302,8 +1296,7 @@ export async function recordAssistantProgress(sessionID: string, input: Assistan
       goal.pendingAttempt = null
       const lowOutput = outputTokens > 0 && outputTokens < (threshold ?? DEFAULT_NO_PROGRESS_TOKEN_THRESHOLD)
       const changedSinceContinuation = Boolean(summary && summary !== goal.continuationBaselineSummary)
-      const noProgress = input.toolCalls != null ? input.toolCalls <= 0 : lowOutput && !changedSinceContinuation
-      if (noProgress) {
+      if (lowOutput && !changedSinceContinuation) {
         goal.noProgressTurns += 1
         if (maxNoProgressTurns && goal.noProgressTurns >= maxNoProgressTurns) {
           accountWallClock(goal)

@@ -181,13 +181,12 @@ Defaults:
 - `max_auto_turns`: `25`; `0` removes the limit. Explicitly resuming a goal with `/goal resume` or `/resume_goal` after it reaches this limit starts a fresh auto-turn window. Token usage and elapsed-time usage are preserved.
 - `min_continue_interval_seconds`: `3`
 - Fast V2 executions that finish inside this interval schedule a delayed continuation; they do not require another user message to wake up.
-- `max_backoff_seconds`: `600`; on OpenCode 2, each consecutive continuation turn without progress doubles the wait before the next continuation, starting from `min_continue_interval_seconds`, up to this many seconds. A turn with progress returns to the normal interval. `0` disables the backoff.
 - `max_turn_time`: unset by default; set a positive number of seconds to retry one active-goal continuation prompt when a model turn remains busy for that long. Each new busy event resets the watchdog. Idle, built-in retry, session deletion, active Task children, and restricted agents suppress the retry. Watchdog retries are independent of `min_continue_interval_seconds` and never consume auto-turn or no-progress budgets, but recognized transport failures still count toward the `max_prompt_failures` ceiling.
 - `max_prompt_failures`: `3`; consecutive transport or no-response continuation failures pause the goal at this ceiling. `0` never pauses for failures. Prompt delivery alone does not reset the count; substantive assistant or tool progress, a new goal, or an explicit resume does.
 - `default_token_budget`: unset by default; when set, new goals inherit this token budget.
 - `max_goal_duration_seconds`: unset by default; when set, new goals inherit this elapsed-time safety limit.
-- `no_progress_token_threshold`: `50`; on OpenCode 1, the output-token floor used to judge whether a goal continuation turn made progress.
-- `max_no_progress_turns`: `2`; consecutive no-progress goal continuation turns before pausing. `0` never pauses; combined with `max_backoff_seconds`, the goal keeps going at a slower pace instead. On OpenCode 2, a continuation turn made progress only when it called at least one tool other than the goal tools, so a long or reworded reply such as "still waiting" does not count. On OpenCode 1 it is judged by output tokens and changed text. Only turns produced by a reserved goal continuation count — ordinary assistant messages never increment this counter.
+- `no_progress_token_threshold`: `50`; output-token floor used to judge whether a goal continuation turn made progress.
+- `max_no_progress_turns`: `2`; consecutive low-progress goal continuation turns before pausing. `0` never pauses. Only turns produced by a reserved goal continuation count — ordinary low-output assistant messages (for example short tool-call-only turns from PTY or status checks) never increment this counter.
 - `locale`: `"en"` by default. Set `"zh-CN"` for Simplified Chinese, or `"auto"` to detect `LC_ALL`, then `LANG`, then
   the OS/JavaScript runtime locale. Unsupported explicit locales fall back to English.
 - `register_command`: `true`; registers `/goal`, `/pause_goal`, and `/resume_goal`.
